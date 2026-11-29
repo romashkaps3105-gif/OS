@@ -1,85 +1,41 @@
--- net.lua: обёртка над интернет-картой для MyOS
-local net = {}
+-- net.lua — сетевой модуль на компоненте modem
+local component = require("component")
+local event     = require("event")
 
-local function getInternet()
-  local addr = component.list("internet")()
-  if not addr then
-    error("Интернет-карта не найдена!")
-  end
-  return component.proxy(addr)
+local M = {}
+
+local modem
+if component.isAvailable("tunnel") then
+  modem = component.tunnel
+elseif component.isAvailable("modem") then
+  modem = component.modem
+  modem.open(2412) -- наш служебный порт
 end
 
--- HTTP(S)-запрос. Возвращает таблицу {body = "..."} или nil + ошибка
-function net.request(url, data, headers, method)
-  local inet = getInternet()
-  if inet.isHttpEnabled and not inet.isHttpEnabled() then
-    return nil, "HTTP отключён в настройках сервера"
-  end
-
-  local ok, handle, err = pcall(inet.request, url, data, headers, method)
-  if not ok or not handle then
-    return nil, err or "не удалось выполнить запрос"
-  end
-
-  local body = {}
-  for chunk in handle do
-    table.insert(body, chunk)
-  end
-  return { body = table.concat(body) }, nil
+function M.getAddress()
+  if not modem then return nil end
+  local addr = modem.address
+  return type(addr) == "string" and addr:sub(1, 8) or "?"
 end
 
--- TCP-сокет с блокирующим чтением
-function net.open(address, port)
-  local inet = getInternet()
-  if inet.isTcpEnabled and not inet.isTcpEnabled() then
-    return nil, "TCP отключён в настройках сервера"
+function M.isAvailable() return modem ~= nil end
+
+-- отправить сообщение: broadcast или конкретному адресату
+function M.send(target, msg)
+  if not modem then return false, "нет модема" end
+  if component.isAvailable("tunnel") then
+    modem.send(msg)
+  else
+    modem.send(target or nil, 2412, msg)
   end
-
-  local socket, err = inet.connect(address, port)
-  if not socket then
-    return nil, err or "не удалось подключиться"
-  end
-
-  local sock = {}
-
-  function sock:read(n)
-    n = n or 1
-    local buffer = ""
-    while #buffer < n do
-      local chunk = socket.read(n - #buffer)
-      if chunk and #chunk > 0 then
-        buffer = buffer .. chunk
-      else
-        computer.pullSignal(0.05)
-      end
-    end
-    return buffer
-  end
-
-  function sock:readLine()
-    local line = ""
-    while true do
-      local chunk = socket.read(1)
-      if chunk and #chunk > 0 then
-        line = line .. chunk
-        if line:sub(-1) == "\n" then
-          return line:sub(1, -2)
-        end
-      else
-        computer.pullSignal(0.05)
-      end
-    end
-  end
-
-  function sock:write(data)
-    return socket.write(data)
-  end
-
-  function sock:close()
-    socket.close()
-  end
-
-  return sock
+  return true
 end
 
-return net
+-- подписка на входящие сообщения: callback(port, sender, message)
+function M.listen(cb)
+  event.listen("modem_message", function(_, _, remote, port, _, _, msg)
+    pcall(cb, port, remote, msg)
+  end)
+end
+
+return M
